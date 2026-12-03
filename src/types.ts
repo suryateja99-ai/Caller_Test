@@ -94,4 +94,5 @@ export interface ServerConfigStatus {
   hasPublicWebhookUrl: boolean;
   twilioWebhookReachable: boolean;
   twilioCallMode: 'live-stream' | 'inline-twiml';
+  inlineTtsFallbackAllowed?: boolean;
 }

@@ -10,18 +10,18 @@ export interface VoiceOptionMeta {
 
 export const PRIMARY_VOICE_OPTIONS: VoiceOptionMeta[] = [
   {
-    id: 'Aoede',
-    agentName: 'Ananya',
-    teluguName: 'అనన్య',
-    shortLabel: 'Ananya · Warm & Calm',
-    tone: 'Polite Warangal tone (24–28), medium-slow & steady',
-  },
-  {
     id: 'Leda',
     agentName: 'Kavya',
     teluguName: 'కావ్య',
     shortLabel: 'Kavya · Soft & Gentle',
     tone: 'Soft medium pitch, gentle & attentive listener',
+  },
+  {
+    id: 'Aoede',
+    agentName: 'Ananya',
+    teluguName: 'అనన్య',
+    shortLabel: 'Ananya · Warm & Calm',
+    tone: 'Polite Warangal tone (24–28), medium-slow & steady',
   },
   {
     id: 'Zephyr',

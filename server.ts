@@ -6,13 +6,7 @@ import { fileURLToPath } from 'url';
 import express, { type Request, type Response } from 'express';
 import twilio from 'twilio';
 import { WebSocketServer, WebSocket } from 'ws';
-import {
-  ActivityHandling,
-  EndSensitivity,
-  Modality,
-  StartSensitivity,
-  type LiveServerMessage,
-} from '@google/genai';
+import type { LiveServerMessage } from '@google/genai';
 import type {
   CallRecord,
   CallStatus,
@@ -22,7 +16,7 @@ import type {
   ServerConfigStatus,
   VoiceOptionId,
 } from './src/types.ts';
-import { mulaw8kBase64ToPcm16kBase64, pcm24kBase64ToMulaw8kBase64 } from './src/server/audioCodec.ts';
+import { createPcm24kToMulaw8kConverter, mulaw8kBase64ToPcm16kBase64 } from './src/server/audioCodec.ts';
 import {
   buildTenglishSystemInstruction,
   escapeXml,
@@ -38,6 +32,7 @@ import {
   getGeminiClient,
   synthesizeTenglishSpeech,
 } from './src/server/gemini.ts';
+import { connectGeminiLive, getDefaultLiveVoice } from './src/server/liveSession.ts';
 import { store } from './src/server/store.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -76,6 +71,10 @@ function resolvePublicBaseUrl(req?: Request): string {
     }
   }
   return '';
+}
+
+function isInlineTtsFallbackAllowed(): boolean {
+  return /^(1|true|yes)$/i.test(process.env.ALLOW_ROBOTIC_TTS_FALLBACK?.trim() || '');
 }
 
 function isPublicHttpsUrl(urlStr: string): boolean {
@@ -244,13 +243,16 @@ function hasSpeechEnergyPcm16Base64(pcm16Base64: string, rmsThreshold = 0.025): 
   }
 }
 
+const LIVE_KICKOFF_TEXT =
+  'The phone call has just connected. Start speaking first right now with a soft, natural, warm greeting in calm Tenglish, confirm you are speaking to the right person, then pause and let them reply. If the client stays silent, politely say hello again 2 or 3 times before waiting longer.';
+
 const SILENCE_NUDGE_PROMPTS = [
-  '(అవతలి వాళ్లు 3 నుంచి 4 సెకన్లుగా ఏం మాట్లాడలేదు. చాలా మృదువుగా, ప్రశాంతంగా: "హలో అండీ, వినిపిస్తుందా?" అని మాత్రమే అడిగి ఆగు.)',
-  '(రెండోసారి కూడా ఇంకా రిప్లై రాలేదు. మృదువుగా, మర్యాదగా: "హలో అండీ, నా వాయిస్ వినిపిస్తుందా?" అని మాత్రమే అడిగి ఆగు.)',
+  '(The other person has been silent for 3 to 4 seconds. Very softly and calmly say only: "Hello andi, vinipisthunda?" and then wait.)',
+  '(Still no reply the second time. Softly and politely say only: "Hello andi, na voice vinipisthunda?" and then wait.)',
 ];
 
 const SILENCE_POLITE_END_PROMPT =
-  '(రెండు సార్లు అడిగినా ఇంకా రిప్లై రాలేదు. ఇప్పుడు చాలా మర్యాదగా, వార్మ్‌గా: "సిగ్నల్ సరిగ్గా లేనట్టుంది అండీ, ఇబ్బంది లేదు, నేను తర్వాత మళ్లీ కాల్ చేస్తాను. థ్యాంక్యూ అండీ." అని చెప్పి కాల్ ముగించు.)';
+  '(No reply even after two checks. Now very politely and warmly say: "Signal sariga lekunnattu undi andi, ibbandi ledu, nenu taruvata malli call chestanu. Thank you andi." and then end the call.)';
 
 function sanitizeServices(input: unknown): ServiceFocus[] {
   if (!Array.isArray(input)) return ['web_app', 'mobile_app', 'meta_ads'];
@@ -263,7 +265,7 @@ function sanitizeServices(input: unknown): ServiceFocus[] {
 function sanitizeVoice(input: unknown): VoiceOptionId {
   return typeof input === 'string' && ALLOWED_VOICES.includes(input as VoiceOptionId)
     ? (input as VoiceOptionId)
-    : 'Aoede';
+    : getDefaultLiveVoice(ALLOWED_VOICES);
 }
 
 function sanitizeText(input: unknown, maxLen = 300): string {
@@ -400,6 +402,7 @@ async function startServer() {
     let streamSid = '';
     let callId = '';
     let liveSession: Awaited<ReturnType<ReturnType<typeof getGeminiClient>['live']['connect']>> | null = null;
+    const pcmToMulaw = createPcm24kToMulaw8kConverter();
     let sessionReady = false;
     let closed = false;
     let silenceTimer: NodeJS.Timeout | null = null;
@@ -519,36 +522,15 @@ async function startServer() {
             voiceName: callRecord.voiceName,
           });
 
-          liveSession = await ai.live.connect({
-            model: 'gemini-3.8-live',
-            config: {
-              responseModalities: [Modality.AUDIO],
-              temperature: 0.65,
-              speechConfig: {
-                languageCode: 'te-IN',
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: callRecord.voiceName },
-                },
-              },
-              realtimeInputConfig: {
-                automaticActivityDetection: {
-                  disabled: false,
-                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
-                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
-                  prefixPaddingMs: 120,
-                  silenceDurationMs: 550,
-                },
-                activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
-              },
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              systemInstruction,
-            },
+          const liveConn = await connectGeminiLive(ai, {
+            voiceName: callRecord.voiceName,
+            systemInstruction,
             callbacks: {
               onmessage: (message: LiveServerMessage) => {
                 if (closed) return;
                 const content = message.serverContent;
 
+                if (content?.interrupted) pcmToMulaw.reset();
                 if (content?.interrupted && streamSid && twilioWs.readyState === WebSocket.OPEN) {
                   clearSilenceTimer();
                   silenceNudgeCount = 0;
@@ -583,7 +565,7 @@ async function startServer() {
                   if (part.inlineData?.data && streamSid && twilioWs.readyState === WebSocket.OPEN) {
                     clearSilenceTimer();
                     lastModelAudioAt = Date.now();
-                    const mulawPayload = pcm24kBase64ToMulaw8kBase64(part.inlineData.data);
+                    const mulawPayload = pcmToMulaw.convert(part.inlineData.data);
                     if (mulawPayload) {
                       // Send crisp 20ms (160-byte) telephony frames for low-jitter audio and instant barge-in clear
                       const mulawBytes = Buffer.from(mulawPayload, 'base64');
@@ -624,16 +606,17 @@ async function startServer() {
               },
             },
           });
+          liveSession = liveConn.session;
 
           sessionReady = true;
-          // Kick off in warm, calm, polite Warangal Telugu (100% Telugu script for pure native accent)
+          // Kick off so the agent speaks first, in a warm natural Tenglish voice
           liveSession.sendClientContent({
             turns: [
               {
                 role: 'user',
                 parts: [
                   {
-                    text: 'హలో? (ఇప్పుడే కాల్ లిఫ్ట్ చేశారు. వరంగల్ నుంచి వచ్చిన మర్యాదగల, వార్మ్, ఫ్రెండ్లీ అమ్మాయిలా మీడియం-స్లో స్పీడ్‌లో చిరునవ్వుతో సాఫ్ట్‌గా హలో చెప్పి పేరు కన్ఫర్మ్ చేసి, వాళ్లు మాట్లాడేందుకు ప్రశాంతంగా ఆగు.)',
+                    text: LIVE_KICKOFF_TEXT,
                   },
                 ],
               },
@@ -812,31 +795,9 @@ async function startServer() {
             greetingOverride,
           });
 
-          liveSession = await ai.live.connect({
-            model: 'gemini-3.8-live',
-            config: {
-              responseModalities: [Modality.AUDIO],
-              temperature: 0.65,
-              speechConfig: {
-                languageCode: 'te-IN',
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName },
-                },
-              },
-              realtimeInputConfig: {
-                automaticActivityDetection: {
-                  disabled: false,
-                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
-                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
-                  prefixPaddingMs: 120,
-                  silenceDurationMs: 550,
-                },
-                activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
-              },
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              systemInstruction,
-            },
+          const liveConn = await connectGeminiLive(ai, {
+            voiceName,
+            systemInstruction,
             callbacks: {
               onmessage: (message: LiveServerMessage) => {
                 if (closed || clientWs.readyState !== WebSocket.OPEN) return;
@@ -913,17 +874,18 @@ async function startServer() {
               },
             },
           });
+          liveSession = liveConn.session;
 
           clientWs.send(JSON.stringify({ type: 'ready', call: callRecord }));
 
-          // Kick off in warm, calm, polite Warangal Telugu (100% Telugu script for pure native accent)
+          // Kick off so the agent speaks first, in a warm natural Tenglish voice
           liveSession.sendClientContent({
             turns: [
               {
                 role: 'user',
                 parts: [
                   {
-                    text: 'హలో? (ఇప్పుడే కాల్ లిఫ్ట్ చేశారు. వరంగల్ నుంచి వచ్చిన మర్యాదగల, వార్మ్, ఫ్రెండ్లీ అమ్మాయిలా మీడియం-స్లో స్పీడ్‌లో చిరునవ్వుతో సాఫ్ట్‌గా హలో చెప్పి పేరు కన్ఫర్మ్ చేసి, వాళ్లు మాట్లాడేందుకు ప్రశాంతంగా ఆగు.)',
+                    text: LIVE_KICKOFF_TEXT,
                   },
                 ],
               },
@@ -1025,6 +987,7 @@ async function startServer() {
       hasPublicWebhookUrl: hasPublicUrl,
       twilioWebhookReachable: webhookReachable,
       twilioCallMode: webhookReachable ? 'live-stream' : 'inline-twiml',
+      inlineTtsFallbackAllowed: isInlineTtsFallbackAllowed(),
     };
     res.json(payload);
   });
@@ -1163,6 +1126,16 @@ async function startServer() {
       ? await probeWebhookReachable(publicBaseUrl)
       : false;
     const callMode: 'live-stream' | 'inline-twiml' = webhookReachable ? 'live-stream' : 'inline-twiml';
+
+    // The inline-TwiML path plays a one-way Twilio <Say> text-to-speech script (no Gemini Live, can't
+    // hear the lead). That is the robotic voice, so it is blocked unless explicitly allowed.
+    if (callMode === 'inline-twiml' && !isInlineTtsFallbackAllowed()) {
+      res.status(409).json({
+        error:
+          'Natural two-way Gemini Live voice needs a public HTTPS webhook URL that Twilio can reach. Publish/deploy the app (or set WEBHOOK_BASE_URL / APP_URL to its public https URL) and retry. The robotic one-way TTS fallback is disabled; set ALLOW_ROBOTIC_TTS_FALLBACK=true to re-enable it.',
+      });
+      return;
+    }
 
     const leadId = sanitizeText(req.body?.leadId, 60) || undefined;
     const leadName = sanitizeText(req.body?.leadName, 80) || 'Lead';
