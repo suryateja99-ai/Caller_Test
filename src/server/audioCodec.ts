@@ -82,3 +82,27 @@ export function pcm24kBase64ToMulaw8kBase64(pcm24kBase64: string): string {
 
   return mulawOut.toString('base64');
 }
+
+/**
+ * Stateful 24kHz PCM16 -> 8kHz mu-law converter for one call. Gemini audio chunks are not guaranteed
+ * to contain a multiple of 3 samples; the stateless function above drops the remainder of every chunk,
+ * which causes tiny clicks and slow pitch/timing drift on the phone line. This keeps the leftover
+ * samples and prepends them to the next chunk so the stream stays continuous.
+ */
+export function createPcm24kToMulaw8kConverter(): { convert: (pcm24kBase64: string) => string; reset: () => void } {
+  let carry: Buffer = Buffer.alloc(0);
+  return {
+    convert(pcm24kBase64: string): string {
+      const incoming = Buffer.from(pcm24kBase64, 'base64');
+      const all = carry.length ? Buffer.concat([carry, incoming]) : incoming;
+      const usableSamples = Math.floor(all.length / 2 / 3) * 3;
+      const usableBytes = usableSamples * 2;
+      carry = Buffer.from(all.subarray(usableBytes));
+      if (usableSamples === 0) return '';
+      return pcm24kBase64ToMulaw8kBase64(all.subarray(0, usableBytes).toString('base64'));
+    },
+    reset() {
+      carry = Buffer.alloc(0);
+    },
+  };
+}

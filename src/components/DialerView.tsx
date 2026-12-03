@@ -264,7 +264,7 @@ export function DialerView({
               Why phone calls sound one-way in Dev Preview
             </div>
             <p>
-              Private dev preview blocks Twilio&apos;s inbound audio stream, so phone calls here play a one-way TTS message that cannot hear you talk. <span className="font-medium text-slate-900">Publish this app</span> (or set a public <code className="font-mono text-[11px]">WEBHOOK_BASE_URL</code>) to switch real phone calls to <span className="font-medium text-slate-900">full two-way humanized Gemini Live</span> (natural breaths, laughs, and instant stop when you speak).
+              Private dev preview blocks Twilio&apos;s inbound audio stream, so natural two-way Gemini Live phone calls are unavailable here{configStatus.inlineTtsFallbackAllowed ? ' and calls fall back to a robotic one-way TTS message' : ' (real calls are blocked instead of playing a robotic one-way TTS message)'}. <span className="font-medium text-slate-900">Publish this app</span> (or set a public <code className="font-mono text-[11px]">WEBHOOK_BASE_URL</code>) to switch real phone calls to <span className="font-medium text-slate-900">full two-way humanized Gemini Live</span> (natural breaths, laughs, and instant stop when you speak).
             </p>
             <div>
               <button

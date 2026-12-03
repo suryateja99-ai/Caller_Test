@@ -45,7 +45,7 @@ export default function App() {
     businessName: 'Deccan Spice Kitchen',
     businessType: 'Cloud Kitchen & Biryani Delivery',
     focusServices: ['web_app', 'mobile_app', 'meta_ads'],
-    voiceName: 'Aoede',
+    voiceName: 'Leda',
     customNotes: 'Looking to grow direct orders around HITEC City and run local Instagram lead ads.',
   });
 
